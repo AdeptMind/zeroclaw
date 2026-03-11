@@ -53,6 +53,7 @@ pub mod proxy_config;
 pub mod pushover;
 pub mod schedule;
 pub mod schema;
+pub mod scope_check;
 pub mod screenshot;
 pub mod shell;
 pub mod subagent_list;
@@ -103,6 +104,7 @@ pub use pushover::PushoverTool;
 pub use schedule::ScheduleTool;
 #[allow(unused_imports)]
 pub use schema::{CleaningStrategy, SchemaCleanr};
+pub use scope_check::ScopeCheckTool;
 pub use screenshot::ScreenshotTool;
 pub use shell::ShellTool;
 pub use subagent_list::SubAgentListTool;
@@ -120,7 +122,7 @@ pub use web_search_tool::WebSearchTool;
 use crate::config::{Config, DelegateAgentConfig};
 use crate::memory::Memory;
 use crate::runtime::{NativeRuntime, RuntimeAdapter};
-use crate::security::SecurityPolicy;
+use crate::security::{ScopePolicy, SecurityPolicy};
 use async_trait::async_trait;
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -174,12 +176,12 @@ pub fn default_tools_with_runtime(
     let mut tools: Vec<Box<dyn Tool>> = Vec::new();
 
     if has_shell_access {
-        tools.push(Box::new(ShellTool::new(security.clone(), runtime.clone())));
+        tools.push(Box::new(ShellTool::new(security.clone(), runtime.clone(), None)));
     }
     if has_filesystem_access {
         tools.push(Box::new(FileReadTool::new(security.clone())));
-        tools.push(Box::new(FileWriteTool::new(security.clone())));
-        tools.push(Box::new(FileEditTool::new(security.clone())));
+        tools.push(Box::new(FileWriteTool::new(security.clone(), None)));
+        tools.push(Box::new(FileEditTool::new(security.clone(), None)));
         tools.push(Box::new(ApplyPatchTool::new()));
         tools.push(Box::new(GlobSearchTool::new(security.clone())));
         tools.push(Box::new(ContentSearchTool::new(security.clone())));
@@ -254,6 +256,10 @@ pub fn all_tools_with_runtime(
         root_config.security.audit.clone(),
     ));
 
+    let scope_policy = Some(Arc::new(ScopePolicy::from_config(
+        root_config.scope_policy.clone(),
+    )));
+
     let mut tool_arcs: Vec<Arc<dyn Tool>> = vec![
         Arc::new(CronAddTool::new(config.clone(), security.clone())),
         Arc::new(CronListTool::new(config.clone())),
@@ -282,6 +288,7 @@ pub fn all_tools_with_runtime(
             security.clone(),
             runtime.clone(),
             Some(syscall_detector.clone()),
+            scope_policy.clone(),
         )));
         tool_arcs.push(Arc::new(ProcessTool::new_with_syscall_detector(
             security.clone(),
@@ -291,13 +298,14 @@ pub fn all_tools_with_runtime(
         tool_arcs.push(Arc::new(GitOperationsTool::new(
             security.clone(),
             workspace_dir.to_path_buf(),
+            scope_policy.clone(),
         )));
     }
 
     if has_filesystem_access {
         tool_arcs.push(Arc::new(FileReadTool::new(security.clone())));
-        tool_arcs.push(Arc::new(FileWriteTool::new(security.clone())));
-        tool_arcs.push(Arc::new(FileEditTool::new(security.clone())));
+        tool_arcs.push(Arc::new(FileWriteTool::new(security.clone(), scope_policy.clone())));
+        tool_arcs.push(Arc::new(FileEditTool::new(security.clone(), scope_policy.clone())));
         tool_arcs.push(Arc::new(ApplyPatchTool::new()));
         tool_arcs.push(Arc::new(GlobSearchTool::new(security.clone())));
         tool_arcs.push(Arc::new(ContentSearchTool::new(security.clone())));
@@ -343,8 +351,12 @@ pub fn all_tools_with_runtime(
             http_config.max_response_size,
             http_config.timeout_secs,
             http_config.user_agent.clone(),
+            scope_policy.clone(),
         )));
     }
+
+    // Scope check advisory tool (always available when scope policy exists)
+    tool_arcs.push(Arc::new(ScopeCheckTool::new(scope_policy.clone())));
 
     if web_fetch_config.enabled {
         tool_arcs.push(Arc::new(WebFetchTool::new(
