@@ -1,0 +1,61 @@
+name: Build and Push Docker Image
+
+permissions:
+  id-token: write
+  contents: read
+
+on:
+  push:
+    branches:
+      - master
+    paths-ignore:
+      - ".github/**"
+      - "docs/**"
+      - "*.md"
+
+env:
+  GAR_REPO: us-central1-docker.pkg.dev/mgmt-1729871488666/tooling
+  IMAGE_NAME: zeroclaw
+
+jobs:
+  build-and-push-image:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repo
+        uses: actions/checkout@v4
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: OIDC Auth to GCP
+        uses: google-github-actions/auth@v2
+        id: auth
+        with:
+          project_id: "adeptmind-ulta"
+          token_format: "access_token"
+          workload_identity_provider: ${{ secrets.PROVIDER_NAME }}
+          service_account: ${{ secrets.SA_EMAIL }}
+
+      - name: Setup gcloud CLI
+        uses: google-github-actions/setup-gcloud@v2
+
+      - name: Configure Docker
+        run: gcloud auth configure-docker -q us-central1-docker.pkg.dev
+
+      - name: Build Docker image
+        uses: docker/build-push-action@v5
+        with:
+          context: .
+          target: release
+          push: false
+          load: true
+          tags: |
+            ${{ env.GAR_REPO }}/${{ env.IMAGE_NAME }}:${{ github.sha }}
+            ${{ env.GAR_REPO }}/${{ env.IMAGE_NAME }}:latest
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      - name: Push image to GAR
+        run: |
+          docker push ${{ env.GAR_REPO }}/${{ env.IMAGE_NAME }}:${{ github.sha }}
+          docker push ${{ env.GAR_REPO }}/${{ env.IMAGE_NAME }}:latest
