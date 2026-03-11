@@ -216,7 +216,11 @@ pub fn all_tools_with_runtime(
     )));
 
     let mut tool_arcs: Vec<Arc<dyn Tool>> = vec![
-        Arc::new(ShellTool::new(security.clone(), runtime, scope_policy.clone())),
+        Arc::new(ShellTool::new(
+            security.clone(),
+            runtime,
+            scope_policy.clone(),
+        )),
         Arc::new(FileReadTool::new(security.clone())),
         Arc::new(FileWriteTool::new(security.clone(), scope_policy.clone())),
         Arc::new(FileEditTool::new(security.clone(), scope_policy.clone())),
