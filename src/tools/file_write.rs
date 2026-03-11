@@ -1,5 +1,5 @@
 use super::traits::{Tool, ToolResult};
-use crate::security::SecurityPolicy;
+use crate::security::{ScopePolicy, SecurityPolicy};
 use async_trait::async_trait;
 use serde_json::json;
 use std::sync::Arc;
@@ -7,11 +7,15 @@ use std::sync::Arc;
 /// Write file contents with path sandboxing
 pub struct FileWriteTool {
     security: Arc<SecurityPolicy>,
+    scope_policy: Option<Arc<ScopePolicy>>,
 }
 
 impl FileWriteTool {
-    pub fn new(security: Arc<SecurityPolicy>) -> Self {
-        Self { security }
+    pub fn new(security: Arc<SecurityPolicy>, scope_policy: Option<Arc<ScopePolicy>>) -> Self {
+        Self {
+            security,
+            scope_policy,
+        }
     }
 }
 
@@ -52,6 +56,18 @@ impl Tool for FileWriteTool {
             .get("content")
             .and_then(|v| v.as_str())
             .ok_or_else(|| anyhow::anyhow!("Missing 'content' parameter"))?;
+
+        // ── Scope policy check ────────────────────────────────────
+        if let Some(ref sp) = self.scope_policy {
+            if let Err(violation) = sp.check_file_path(path) {
+                tracing::warn!(tool = "file_write", target = %violation.target, reason = %violation.reason, "scope policy violation");
+                return Ok(ToolResult {
+                    success: false,
+                    output: format!("Scope policy violation: {}", violation.reason),
+                    error: Some(format!("Scope policy violation: {}", violation.reason)),
+                });
+            }
+        }
 
         if !self.security.can_act() {
             return Ok(ToolResult {
@@ -189,13 +205,13 @@ mod tests {
 
     #[test]
     fn file_write_name() {
-        let tool = FileWriteTool::new(test_security(std::env::temp_dir()));
+        let tool = FileWriteTool::new(test_security(std::env::temp_dir()), None);
         assert_eq!(tool.name(), "file_write");
     }
 
     #[test]
     fn file_write_schema_has_path_and_content() {
-        let tool = FileWriteTool::new(test_security(std::env::temp_dir()));
+        let tool = FileWriteTool::new(test_security(std::env::temp_dir()), None);
         let schema = tool.parameters_schema();
         assert!(schema["properties"]["path"].is_object());
         assert!(schema["properties"]["content"].is_object());
@@ -210,7 +226,7 @@ mod tests {
         let _ = tokio::fs::remove_dir_all(&dir).await;
         tokio::fs::create_dir_all(&dir).await.unwrap();
 
-        let tool = FileWriteTool::new(test_security(dir.clone()));
+        let tool = FileWriteTool::new(test_security(dir.clone()), None);
         let result = tool
             .execute(json!({"path": "out.txt", "content": "written!"}))
             .await
@@ -232,7 +248,7 @@ mod tests {
         let _ = tokio::fs::remove_dir_all(&dir).await;
         tokio::fs::create_dir_all(&dir).await.unwrap();
 
-        let tool = FileWriteTool::new(test_security(dir.clone()));
+        let tool = FileWriteTool::new(test_security(dir.clone()), None);
         let result = tool
             .execute(json!({"path": "a/b/c/deep.txt", "content": "deep"}))
             .await
@@ -256,7 +272,7 @@ mod tests {
             .await
             .unwrap();
 
-        let tool = FileWriteTool::new(test_security(dir.clone()));
+        let tool = FileWriteTool::new(test_security(dir.clone()), None);
         let result = tool
             .execute(json!({"path": "exist.txt", "content": "new"}))
             .await
@@ -277,7 +293,7 @@ mod tests {
         let _ = tokio::fs::remove_dir_all(&dir).await;
         tokio::fs::create_dir_all(&dir).await.unwrap();
 
-        let tool = FileWriteTool::new(test_security(dir.clone()));
+        let tool = FileWriteTool::new(test_security(dir.clone()), None);
         let result = tool
             .execute(json!({"path": "../../etc/evil", "content": "bad"}))
             .await
@@ -290,7 +306,7 @@ mod tests {
 
     #[tokio::test]
     async fn file_write_blocks_absolute_path() {
-        let tool = FileWriteTool::new(test_security(std::env::temp_dir()));
+        let tool = FileWriteTool::new(test_security(std::env::temp_dir()), None);
         let result = tool
             .execute(json!({"path": "/etc/evil", "content": "bad"}))
             .await
@@ -301,14 +317,14 @@ mod tests {
 
     #[tokio::test]
     async fn file_write_missing_path_param() {
-        let tool = FileWriteTool::new(test_security(std::env::temp_dir()));
+        let tool = FileWriteTool::new(test_security(std::env::temp_dir()), None);
         let result = tool.execute(json!({"content": "data"})).await;
         assert!(result.is_err());
     }
 
     #[tokio::test]
     async fn file_write_missing_content_param() {
-        let tool = FileWriteTool::new(test_security(std::env::temp_dir()));
+        let tool = FileWriteTool::new(test_security(std::env::temp_dir()), None);
         let result = tool.execute(json!({"path": "file.txt"})).await;
         assert!(result.is_err());
     }
@@ -319,7 +335,7 @@ mod tests {
         let _ = tokio::fs::remove_dir_all(&dir).await;
         tokio::fs::create_dir_all(&dir).await.unwrap();
 
-        let tool = FileWriteTool::new(test_security(dir.clone()));
+        let tool = FileWriteTool::new(test_security(dir.clone()), None);
         let result = tool
             .execute(json!({"path": "empty.txt", "content": ""}))
             .await
@@ -345,7 +361,7 @@ mod tests {
 
         symlink(&outside, workspace.join("escape_dir")).unwrap();
 
-        let tool = FileWriteTool::new(test_security(workspace.clone()));
+        let tool = FileWriteTool::new(test_security(workspace.clone()), None);
         let result = tool
             .execute(json!({"path": "escape_dir/hijack.txt", "content": "bad"}))
             .await
@@ -368,7 +384,10 @@ mod tests {
         let _ = tokio::fs::remove_dir_all(&dir).await;
         tokio::fs::create_dir_all(&dir).await.unwrap();
 
-        let tool = FileWriteTool::new(test_security_with(dir.clone(), AutonomyLevel::ReadOnly, 20));
+        let tool = FileWriteTool::new(
+            test_security_with(dir.clone(), AutonomyLevel::ReadOnly, 20),
+            None,
+        );
         let result = tool
             .execute(json!({"path": "out.txt", "content": "should-block"}))
             .await
@@ -387,11 +406,10 @@ mod tests {
         let _ = tokio::fs::remove_dir_all(&dir).await;
         tokio::fs::create_dir_all(&dir).await.unwrap();
 
-        let tool = FileWriteTool::new(test_security_with(
-            dir.clone(),
-            AutonomyLevel::Supervised,
-            0,
-        ));
+        let tool = FileWriteTool::new(
+            test_security_with(dir.clone(), AutonomyLevel::Supervised, 0),
+            None,
+        );
         let result = tool
             .execute(json!({"path": "out.txt", "content": "should-block"}))
             .await
@@ -429,7 +447,7 @@ mod tests {
             .unwrap();
         symlink(outside.join("target.txt"), workspace.join("linked.txt")).unwrap();
 
-        let tool = FileWriteTool::new(test_security(workspace.clone()));
+        let tool = FileWriteTool::new(test_security(workspace.clone()), None);
         let result = tool
             .execute(json!({"path": "linked.txt", "content": "overwritten"}))
             .await
@@ -456,12 +474,73 @@ mod tests {
         let _ = tokio::fs::remove_dir_all(&dir).await;
         tokio::fs::create_dir_all(&dir).await.unwrap();
 
-        let tool = FileWriteTool::new(test_security(dir.clone()));
+        let tool = FileWriteTool::new(test_security(dir.clone()), None);
         let result = tool
             .execute(json!({"path": "file\u{0000}.txt", "content": "bad"}))
             .await
             .unwrap();
         assert!(!result.success, "paths with null bytes must be blocked");
+
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+    }
+
+    // ── Scope policy tests ──────────────────────────────────────
+
+    fn scope_policy_allowing(paths: Vec<&str>) -> Arc<ScopePolicy> {
+        use crate::config::schema::ScopePolicyConfig;
+        Arc::new(ScopePolicy::from_config(ScopePolicyConfig {
+            enabled: true,
+            allowed_file_paths: paths.into_iter().map(String::from).collect(),
+            ..Default::default()
+        }))
+    }
+
+    #[tokio::test]
+    async fn file_write_scope_policy_refuses_outside_path() {
+        let dir = std::env::temp_dir().join("zeroclaw_test_fw_scope_deny");
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+        tokio::fs::create_dir_all(&dir).await.unwrap();
+
+        let sp = scope_policy_allowing(vec!["/zeroclaw-data/workspace/"]);
+        let tool = FileWriteTool::new(test_security(dir.clone()), Some(sp));
+        let result = tool
+            .execute(json!({"path": "/etc/passwd", "content": "bad"}))
+            .await
+            .unwrap();
+
+        assert!(!result.success);
+        assert!(result
+            .error
+            .as_deref()
+            .unwrap_or("")
+            .contains("Scope policy violation"));
+
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+    }
+
+    #[tokio::test]
+    async fn file_write_scope_policy_allows_permitted_path() {
+        let dir = std::env::temp_dir().join("zeroclaw_test_fw_scope_allow");
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+        tokio::fs::create_dir_all(&dir).await.unwrap();
+
+        let sp = scope_policy_allowing(vec!["/zeroclaw-data/workspace/"]);
+        let tool = FileWriteTool::new(test_security(dir.clone()), Some(sp));
+        let result = tool
+            .execute(json!({"path": "/zeroclaw-data/workspace/out.txt", "content": "ok"}))
+            .await
+            .unwrap();
+
+        // Scope policy passes; may fail later on SecurityPolicy path check — that's fine.
+        // We only verify scope policy did NOT reject it.
+        assert!(
+            !result
+                .error
+                .as_deref()
+                .unwrap_or("")
+                .contains("Scope policy violation"),
+            "scope policy should not block an allowed path"
+        );
 
         let _ = tokio::fs::remove_dir_all(&dir).await;
     }

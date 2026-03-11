@@ -1,5 +1,5 @@
 use super::traits::{Tool, ToolResult};
-use crate::security::SecurityPolicy;
+use crate::security::{ScopePolicy, SecurityPolicy};
 use async_trait::async_trait;
 use serde_json::json;
 use std::sync::Arc;
@@ -12,11 +12,15 @@ use std::sync::Arc;
 /// the matched text. Security checks mirror [`super::file_write::FileWriteTool`].
 pub struct FileEditTool {
     security: Arc<SecurityPolicy>,
+    scope_policy: Option<Arc<ScopePolicy>>,
 }
 
 impl FileEditTool {
-    pub fn new(security: Arc<SecurityPolicy>) -> Self {
-        Self { security }
+    pub fn new(security: Arc<SecurityPolicy>, scope_policy: Option<Arc<ScopePolicy>>) -> Self {
+        Self {
+            security,
+            scope_policy,
+        }
     }
 }
 
@@ -76,7 +80,19 @@ impl Tool for FileEditTool {
             });
         }
 
-        // ── 2. Autonomy check ──────────────────────────────────────
+        // ── 2. Scope policy check ────────────────────────────────────
+        if let Some(ref sp) = self.scope_policy {
+            if let Err(violation) = sp.check_file_path(path) {
+                tracing::warn!(tool = "file_edit", target = %violation.target, reason = %violation.reason, "scope policy violation");
+                return Ok(ToolResult {
+                    success: false,
+                    output: format!("Scope policy violation: {}", violation.reason),
+                    error: Some(format!("Scope policy violation: {}", violation.reason)),
+                });
+            }
+        }
+
+        // ── 3. Autonomy check ──────────────────────────────────────
         if !self.security.can_act() {
             return Ok(ToolResult {
                 success: false,
@@ -250,13 +266,13 @@ mod tests {
 
     #[test]
     fn file_edit_name() {
-        let tool = FileEditTool::new(test_security(std::env::temp_dir()));
+        let tool = FileEditTool::new(test_security(std::env::temp_dir()), None);
         assert_eq!(tool.name(), "file_edit");
     }
 
     #[test]
     fn file_edit_schema_has_required_params() {
-        let tool = FileEditTool::new(test_security(std::env::temp_dir()));
+        let tool = FileEditTool::new(test_security(std::env::temp_dir()), None);
         let schema = tool.parameters_schema();
         assert!(schema["properties"]["path"].is_object());
         assert!(schema["properties"]["old_string"].is_object());
@@ -276,7 +292,7 @@ mod tests {
             .await
             .unwrap();
 
-        let tool = FileEditTool::new(test_security(dir.clone()));
+        let tool = FileEditTool::new(test_security(dir.clone()), None);
         let result = tool
             .execute(json!({
                 "path": "test.txt",
@@ -306,7 +322,7 @@ mod tests {
             .await
             .unwrap();
 
-        let tool = FileEditTool::new(test_security(dir.clone()));
+        let tool = FileEditTool::new(test_security(dir.clone()), None);
         let result = tool
             .execute(json!({
                 "path": "test.txt",
@@ -337,7 +353,7 @@ mod tests {
             .await
             .unwrap();
 
-        let tool = FileEditTool::new(test_security(dir.clone()));
+        let tool = FileEditTool::new(test_security(dir.clone()), None);
         let result = tool
             .execute(json!({
                 "path": "test.txt",
@@ -372,7 +388,7 @@ mod tests {
             .await
             .unwrap();
 
-        let tool = FileEditTool::new(test_security(dir.clone()));
+        let tool = FileEditTool::new(test_security(dir.clone()), None);
         let result = tool
             .execute(json!({
                 "path": "test.txt",
@@ -398,7 +414,7 @@ mod tests {
 
     #[tokio::test]
     async fn file_edit_missing_path_param() {
-        let tool = FileEditTool::new(test_security(std::env::temp_dir()));
+        let tool = FileEditTool::new(test_security(std::env::temp_dir()), None);
         let result = tool
             .execute(json!({"old_string": "a", "new_string": "b"}))
             .await;
@@ -407,7 +423,7 @@ mod tests {
 
     #[tokio::test]
     async fn file_edit_missing_old_string_param() {
-        let tool = FileEditTool::new(test_security(std::env::temp_dir()));
+        let tool = FileEditTool::new(test_security(std::env::temp_dir()), None);
         let result = tool
             .execute(json!({"path": "f.txt", "new_string": "b"}))
             .await;
@@ -416,7 +432,7 @@ mod tests {
 
     #[tokio::test]
     async fn file_edit_missing_new_string_param() {
-        let tool = FileEditTool::new(test_security(std::env::temp_dir()));
+        let tool = FileEditTool::new(test_security(std::env::temp_dir()), None);
         let result = tool
             .execute(json!({"path": "f.txt", "old_string": "a"}))
             .await;
@@ -432,7 +448,7 @@ mod tests {
             .await
             .unwrap();
 
-        let tool = FileEditTool::new(test_security(dir.clone()));
+        let tool = FileEditTool::new(test_security(dir.clone()), None);
         let result = tool
             .execute(json!({
                 "path": "test.txt",
@@ -463,7 +479,7 @@ mod tests {
         let _ = tokio::fs::remove_dir_all(&dir).await;
         tokio::fs::create_dir_all(&dir).await.unwrap();
 
-        let tool = FileEditTool::new(test_security(dir.clone()));
+        let tool = FileEditTool::new(test_security(dir.clone()), None);
         let result = tool
             .execute(json!({
                 "path": "../../etc/passwd",
@@ -481,7 +497,7 @@ mod tests {
 
     #[tokio::test]
     async fn file_edit_blocks_absolute_path() {
-        let tool = FileEditTool::new(test_security(std::env::temp_dir()));
+        let tool = FileEditTool::new(test_security(std::env::temp_dir()), None);
         let result = tool
             .execute(json!({
                 "path": "/etc/passwd",
@@ -510,7 +526,7 @@ mod tests {
 
         symlink(&outside, workspace.join("escape_dir")).unwrap();
 
-        let tool = FileEditTool::new(test_security(workspace.clone()));
+        let tool = FileEditTool::new(test_security(workspace.clone()), None);
         let result = tool
             .execute(json!({
                 "path": "escape_dir/target.txt",
@@ -548,7 +564,7 @@ mod tests {
             .unwrap();
         symlink(outside.join("target.txt"), workspace.join("linked.txt")).unwrap();
 
-        let tool = FileEditTool::new(test_security(workspace.clone()));
+        let tool = FileEditTool::new(test_security(workspace.clone()), None);
         let result = tool
             .execute(json!({
                 "path": "linked.txt",
@@ -581,7 +597,10 @@ mod tests {
             .await
             .unwrap();
 
-        let tool = FileEditTool::new(test_security_with(dir.clone(), AutonomyLevel::ReadOnly, 20));
+        let tool = FileEditTool::new(
+            test_security_with(dir.clone(), AutonomyLevel::ReadOnly, 20),
+            None,
+        );
         let result = tool
             .execute(json!({
                 "path": "test.txt",
@@ -611,11 +630,10 @@ mod tests {
             .await
             .unwrap();
 
-        let tool = FileEditTool::new(test_security_with(
-            dir.clone(),
-            AutonomyLevel::Supervised,
-            0,
-        ));
+        let tool = FileEditTool::new(
+            test_security_with(dir.clone(), AutonomyLevel::Supervised, 0),
+            None,
+        );
         let result = tool
             .execute(json!({
                 "path": "test.txt",
@@ -646,7 +664,7 @@ mod tests {
         let _ = tokio::fs::remove_dir_all(&dir).await;
         tokio::fs::create_dir_all(&dir).await.unwrap();
 
-        let tool = FileEditTool::new(test_security(dir.clone()));
+        let tool = FileEditTool::new(test_security(dir.clone()), None);
         let result = tool
             .execute(json!({
                 "path": "missing.txt",
@@ -672,7 +690,7 @@ mod tests {
         let _ = tokio::fs::remove_dir_all(&dir).await;
         tokio::fs::create_dir_all(&dir).await.unwrap();
 
-        let tool = FileEditTool::new(test_security(dir.clone()));
+        let tool = FileEditTool::new(test_security(dir.clone()), None);
         let result = tool
             .execute(json!({
                 "path": "test\0evil.txt",
@@ -683,6 +701,77 @@ mod tests {
             .unwrap();
         assert!(!result.success);
         assert!(result.error.as_ref().unwrap().contains("not allowed"));
+
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+    }
+
+    // ── Scope policy tests ──────────────────────────────────────
+
+    fn scope_policy_allowing(paths: Vec<&str>) -> Arc<ScopePolicy> {
+        use crate::config::schema::ScopePolicyConfig;
+        Arc::new(ScopePolicy::from_config(ScopePolicyConfig {
+            enabled: true,
+            allowed_file_paths: paths.into_iter().map(String::from).collect(),
+            ..Default::default()
+        }))
+    }
+
+    #[tokio::test]
+    async fn file_edit_scope_policy_refuses_outside_path() {
+        let dir = std::env::temp_dir().join("zeroclaw_test_fe_scope_deny");
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+        tokio::fs::create_dir_all(&dir).await.unwrap();
+
+        let sp = scope_policy_allowing(vec!["/zeroclaw-data/workspace/"]);
+        let tool = FileEditTool::new(test_security(dir.clone()), Some(sp));
+        let result = tool
+            .execute(json!({
+                "path": "/etc/passwd",
+                "old_string": "root",
+                "new_string": "hacked"
+            }))
+            .await
+            .unwrap();
+
+        assert!(!result.success);
+        assert!(result
+            .error
+            .as_deref()
+            .unwrap_or("")
+            .contains("Scope policy violation"));
+
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+    }
+
+    #[tokio::test]
+    async fn file_edit_scope_policy_allows_permitted_path() {
+        let dir = std::env::temp_dir().join("zeroclaw_test_fe_scope_allow");
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+        tokio::fs::create_dir_all(&dir).await.unwrap();
+        tokio::fs::write(dir.join("test.txt"), "hello world")
+            .await
+            .unwrap();
+
+        let sp = scope_policy_allowing(vec!["/zeroclaw-data/workspace/"]);
+        let tool = FileEditTool::new(test_security(dir.clone()), Some(sp));
+        let result = tool
+            .execute(json!({
+                "path": "/zeroclaw-data/workspace/test.txt",
+                "old_string": "hello",
+                "new_string": "goodbye"
+            }))
+            .await
+            .unwrap();
+
+        // Scope policy passes; may fail later on SecurityPolicy path check — that's fine.
+        assert!(
+            !result
+                .error
+                .as_deref()
+                .unwrap_or("")
+                .contains("Scope policy violation"),
+            "scope policy should not block an allowed path"
+        );
 
         let _ = tokio::fs::remove_dir_all(&dir).await;
     }
