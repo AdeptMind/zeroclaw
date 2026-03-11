@@ -176,7 +176,11 @@ pub fn default_tools_with_runtime(
     let mut tools: Vec<Box<dyn Tool>> = Vec::new();
 
     if has_shell_access {
-        tools.push(Box::new(ShellTool::new(security.clone(), runtime.clone(), None)));
+        tools.push(Box::new(ShellTool::new(
+            security.clone(),
+            runtime.clone(),
+            None,
+        )));
     }
     if has_filesystem_access {
         tools.push(Box::new(FileReadTool::new(security.clone())));
@@ -304,8 +308,14 @@ pub fn all_tools_with_runtime(
 
     if has_filesystem_access {
         tool_arcs.push(Arc::new(FileReadTool::new(security.clone())));
-        tool_arcs.push(Arc::new(FileWriteTool::new(security.clone(), scope_policy.clone())));
-        tool_arcs.push(Arc::new(FileEditTool::new(security.clone(), scope_policy.clone())));
+        tool_arcs.push(Arc::new(FileWriteTool::new(
+            security.clone(),
+            scope_policy.clone(),
+        )));
+        tool_arcs.push(Arc::new(FileEditTool::new(
+            security.clone(),
+            scope_policy.clone(),
+        )));
         tool_arcs.push(Arc::new(ApplyPatchTool::new()));
         tool_arcs.push(Arc::new(GlobSearchTool::new(security.clone())));
         tool_arcs.push(Arc::new(ContentSearchTool::new(security.clone())));
