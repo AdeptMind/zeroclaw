@@ -128,6 +128,10 @@ pub struct Config {
     #[serde(default)]
     pub security: SecurityConfig,
 
+    /// Scope policy configuration (`[scope_policy]`).
+    #[serde(default)]
+    pub scope_policy: ScopePolicyConfig,
+
     /// Runtime adapter configuration (`[runtime]`). Controls native vs Docker execution.
     #[serde(default)]
     pub runtime: RuntimeConfig,
@@ -4590,6 +4594,56 @@ pub fn default_nostr_relays() -> Vec<String> {
     ]
 }
 
+// ── Scope Policy ────────────────────────────────────────────────
+
+/// Repository scope entry: org/name + allowed paths.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct ScopedRepo {
+    /// Repository in "org/name" format.
+    pub repo: String,
+    /// Allowed path prefixes within the repository (must be non-empty).
+    pub paths: Vec<String>,
+}
+
+/// Scope policy configuration (`[scope_policy]` section).
+///
+/// When enabled, restricts tool actions to explicitly allowed repos,
+/// HTTP domains, file paths, and commands.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct ScopePolicyConfig {
+    /// Enable scope policy enforcement. Default: `false`.
+    #[serde(default)]
+    pub enabled: bool,
+    /// Allowed repository scopes.
+    #[serde(default)]
+    pub allowed_repos: Vec<ScopedRepo>,
+    /// Allowed HTTP domain patterns (exact or wildcard).
+    #[serde(default)]
+    pub allowed_http_domains: Vec<String>,
+    /// Allowed file path prefixes.
+    #[serde(default)]
+    pub allowed_file_paths: Vec<String>,
+    /// Commands subject to scope enforcement. Default: `["gh", "gcloud"]`.
+    #[serde(default = "default_scoped_commands")]
+    pub scoped_commands: Vec<String>,
+}
+
+fn default_scoped_commands() -> Vec<String> {
+    vec!["gh".to_string(), "gcloud".to_string()]
+}
+
+impl Default for ScopePolicyConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            allowed_repos: Vec::new(),
+            allowed_http_domains: Vec::new(),
+            allowed_file_paths: Vec::new(),
+            scoped_commands: default_scoped_commands(),
+        }
+    }
+}
+
 // ── Config impl ──────────────────────────────────────────────────
 
 impl Default for Config {
@@ -4612,6 +4666,7 @@ impl Default for Config {
             observability: ObservabilityConfig::default(),
             autonomy: AutonomyConfig::default(),
             security: SecurityConfig::default(),
+            scope_policy: ScopePolicyConfig::default(),
             runtime: RuntimeConfig::default(),
             research: ResearchPhaseConfig::default(),
             reliability: ReliabilityConfig::default(),
@@ -5936,6 +5991,13 @@ impl Config {
             anyhow::bail!("coordination.max_seen_message_ids must be greater than 0");
         }
 
+        // Scope policy
+        for (i, repo) in self.scope_policy.allowed_repos.iter().enumerate() {
+            if repo.paths.is_empty() {
+                anyhow::bail!("scope_policy.allowed_repos[{i}].paths must not be empty");
+            }
+        }
+
         Ok(())
     }
 
@@ -6826,6 +6888,7 @@ default_temperature = 0.7
                 non_cli_natural_language_approval_mode_by_channel: HashMap::new(),
             },
             security: SecurityConfig::default(),
+            scope_policy: ScopePolicyConfig::default(),
             runtime: RuntimeConfig {
                 kind: "docker".into(),
                 ..RuntimeConfig::default()
@@ -7235,6 +7298,7 @@ tool_dispatcher = "xml"
             observability: ObservabilityConfig::default(),
             autonomy: AutonomyConfig::default(),
             security: SecurityConfig::default(),
+            scope_policy: ScopePolicyConfig::default(),
             runtime: RuntimeConfig::default(),
             research: ResearchPhaseConfig::default(),
             reliability: ReliabilityConfig::default(),
@@ -10147,5 +10211,74 @@ baseline_syscalls = ["read", "write", "openat", "close"]
         config
             .validate()
             .expect("disabled coordination should allow empty lead agent");
+    }
+
+    // ── Scope Policy ────────────────────────────────────────────
+
+    #[test]
+    async fn scope_policy_config_default() {
+        let sp = ScopePolicyConfig::default();
+        assert!(!sp.enabled);
+        assert!(sp.allowed_repos.is_empty());
+        assert!(sp.allowed_http_domains.is_empty());
+        assert!(sp.allowed_file_paths.is_empty());
+        assert_eq!(sp.scoped_commands, vec!["gh", "gcloud"]);
+    }
+
+    #[test]
+    async fn scope_policy_config_parses_valid_toml() {
+        let raw = r#"
+enabled = true
+allowed_http_domains = ["api.github.com", "*.googleapis.com"]
+allowed_file_paths = ["/home/ci/workspace"]
+scoped_commands = ["gh", "gcloud", "aws"]
+
+[[allowed_repos]]
+repo = "zeroclaw-labs/zeroclaw"
+paths = ["src/", "docs/"]
+
+[[allowed_repos]]
+repo = "zeroclaw-labs/infra"
+paths = ["terraform/"]
+"#;
+        let parsed: ScopePolicyConfig = toml::from_str(raw).unwrap();
+        assert!(parsed.enabled);
+        assert_eq!(parsed.allowed_repos.len(), 2);
+        assert_eq!(parsed.allowed_repos[0].repo, "zeroclaw-labs/zeroclaw");
+        assert_eq!(parsed.allowed_repos[0].paths, vec!["src/", "docs/"]);
+        assert_eq!(parsed.allowed_repos[1].repo, "zeroclaw-labs/infra");
+        assert_eq!(parsed.allowed_repos[1].paths, vec!["terraform/"]);
+        assert_eq!(
+            parsed.allowed_http_domains,
+            vec!["api.github.com", "*.googleapis.com"]
+        );
+        assert_eq!(parsed.allowed_file_paths, vec!["/home/ci/workspace"]);
+        assert_eq!(parsed.scoped_commands, vec!["gh", "gcloud", "aws"]);
+    }
+
+    #[test]
+    async fn scope_policy_config_rejects_empty_paths() {
+        let mut cfg = Config::default();
+        cfg.scope_policy.allowed_repos.push(ScopedRepo {
+            repo: "org/repo".into(),
+            paths: vec![],
+        });
+        let err = cfg.validate().unwrap_err();
+        assert!(err
+            .to_string()
+            .contains("scope_policy.allowed_repos[0].paths must not be empty"));
+    }
+
+    #[test]
+    async fn scope_policy_config_defaults_when_section_missing() {
+        let toml_str = r#"
+workspace_dir = "/tmp/workspace"
+config_path = "/tmp/config.toml"
+default_temperature = 0.7
+"#;
+        let parsed: Config = toml::from_str(toml_str).unwrap();
+        assert!(!parsed.scope_policy.enabled);
+        assert!(parsed.scope_policy.allowed_repos.is_empty());
+        assert_eq!(parsed.scope_policy.scoped_commands, vec!["gh", "gcloud"]);
     }
 }
