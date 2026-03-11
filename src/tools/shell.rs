@@ -1,5 +1,6 @@
 use super::traits::{Tool, ToolResult};
 use crate::runtime::RuntimeAdapter;
+use crate::security::ScopePolicy;
 use crate::security::SecurityPolicy;
 use async_trait::async_trait;
 use serde_json::json;
@@ -21,11 +22,20 @@ const SAFE_ENV_VARS: &[&str] = &[
 pub struct ShellTool {
     security: Arc<SecurityPolicy>,
     runtime: Arc<dyn RuntimeAdapter>,
+    scope_policy: Option<Arc<ScopePolicy>>,
 }
 
 impl ShellTool {
-    pub fn new(security: Arc<SecurityPolicy>, runtime: Arc<dyn RuntimeAdapter>) -> Self {
-        Self { security, runtime }
+    pub fn new(
+        security: Arc<SecurityPolicy>,
+        runtime: Arc<dyn RuntimeAdapter>,
+        scope_policy: Option<Arc<ScopePolicy>>,
+    ) -> Self {
+        Self {
+            security,
+            runtime,
+            scope_policy,
+        }
     }
 }
 
@@ -94,6 +104,17 @@ impl Tool for ShellTool {
             .get("approved")
             .and_then(|v| v.as_bool())
             .unwrap_or(false);
+
+        if let Some(ref sp) = self.scope_policy {
+            if let Err(violation) = sp.check_shell_command(command) {
+                tracing::warn!(tool = "shell", target = %violation.target, reason = %violation.reason, "scope policy violation");
+                return Ok(ToolResult {
+                    success: false,
+                    output: format!("Scope policy violation: {}", violation.reason),
+                    error: Some(format!("Scope policy violation: {}", violation.reason)),
+                });
+            }
+        }
 
         if self.security.is_rate_limited() {
             return Ok(ToolResult {
@@ -226,19 +247,31 @@ mod tests {
 
     #[test]
     fn shell_tool_name() {
-        let tool = ShellTool::new(test_security(AutonomyLevel::Supervised), test_runtime());
+        let tool = ShellTool::new(
+            test_security(AutonomyLevel::Supervised),
+            test_runtime(),
+            None,
+        );
         assert_eq!(tool.name(), "shell");
     }
 
     #[test]
     fn shell_tool_description() {
-        let tool = ShellTool::new(test_security(AutonomyLevel::Supervised), test_runtime());
+        let tool = ShellTool::new(
+            test_security(AutonomyLevel::Supervised),
+            test_runtime(),
+            None,
+        );
         assert!(!tool.description().is_empty());
     }
 
     #[test]
     fn shell_tool_schema_has_command() {
-        let tool = ShellTool::new(test_security(AutonomyLevel::Supervised), test_runtime());
+        let tool = ShellTool::new(
+            test_security(AutonomyLevel::Supervised),
+            test_runtime(),
+            None,
+        );
         let schema = tool.parameters_schema();
         assert!(schema["properties"]["command"].is_object());
         assert!(schema["required"]
@@ -250,7 +283,11 @@ mod tests {
 
     #[tokio::test]
     async fn shell_executes_allowed_command() {
-        let tool = ShellTool::new(test_security(AutonomyLevel::Supervised), test_runtime());
+        let tool = ShellTool::new(
+            test_security(AutonomyLevel::Supervised),
+            test_runtime(),
+            None,
+        );
         let result = tool
             .execute(json!({"command": "echo hello"}))
             .await
@@ -262,7 +299,11 @@ mod tests {
 
     #[tokio::test]
     async fn shell_blocks_disallowed_command() {
-        let tool = ShellTool::new(test_security(AutonomyLevel::Supervised), test_runtime());
+        let tool = ShellTool::new(
+            test_security(AutonomyLevel::Supervised),
+            test_runtime(),
+            None,
+        );
         let result = tool
             .execute(json!({"command": "rm -rf /"}))
             .await
@@ -274,7 +315,7 @@ mod tests {
 
     #[tokio::test]
     async fn shell_blocks_readonly() {
-        let tool = ShellTool::new(test_security(AutonomyLevel::ReadOnly), test_runtime());
+        let tool = ShellTool::new(test_security(AutonomyLevel::ReadOnly), test_runtime(), None);
         let result = tool
             .execute(json!({"command": "ls"}))
             .await
@@ -289,7 +330,11 @@ mod tests {
 
     #[tokio::test]
     async fn shell_missing_command_param() {
-        let tool = ShellTool::new(test_security(AutonomyLevel::Supervised), test_runtime());
+        let tool = ShellTool::new(
+            test_security(AutonomyLevel::Supervised),
+            test_runtime(),
+            None,
+        );
         let result = tool.execute(json!({})).await;
         assert!(result.is_err());
         assert!(result.unwrap_err().to_string().contains("command"));
@@ -297,14 +342,22 @@ mod tests {
 
     #[tokio::test]
     async fn shell_wrong_type_param() {
-        let tool = ShellTool::new(test_security(AutonomyLevel::Supervised), test_runtime());
+        let tool = ShellTool::new(
+            test_security(AutonomyLevel::Supervised),
+            test_runtime(),
+            None,
+        );
         let result = tool.execute(json!({"command": 123})).await;
         assert!(result.is_err());
     }
 
     #[tokio::test]
     async fn shell_captures_exit_code() {
-        let tool = ShellTool::new(test_security(AutonomyLevel::Supervised), test_runtime());
+        let tool = ShellTool::new(
+            test_security(AutonomyLevel::Supervised),
+            test_runtime(),
+            None,
+        );
         let result = tool
             .execute(json!({"command": "ls /nonexistent_dir_xyz"}))
             .await
@@ -314,7 +367,11 @@ mod tests {
 
     #[tokio::test]
     async fn shell_blocks_absolute_path_argument() {
-        let tool = ShellTool::new(test_security(AutonomyLevel::Supervised), test_runtime());
+        let tool = ShellTool::new(
+            test_security(AutonomyLevel::Supervised),
+            test_runtime(),
+            None,
+        );
         let result = tool
             .execute(json!({"command": "cat /etc/passwd"}))
             .await
@@ -329,7 +386,11 @@ mod tests {
 
     #[tokio::test]
     async fn shell_blocks_option_assignment_path_argument() {
-        let tool = ShellTool::new(test_security(AutonomyLevel::Supervised), test_runtime());
+        let tool = ShellTool::new(
+            test_security(AutonomyLevel::Supervised),
+            test_runtime(),
+            None,
+        );
         let result = tool
             .execute(json!({"command": "grep --file=/etc/passwd root ./src"}))
             .await
@@ -344,7 +405,11 @@ mod tests {
 
     #[tokio::test]
     async fn shell_blocks_short_option_attached_path_argument() {
-        let tool = ShellTool::new(test_security(AutonomyLevel::Supervised), test_runtime());
+        let tool = ShellTool::new(
+            test_security(AutonomyLevel::Supervised),
+            test_runtime(),
+            None,
+        );
         let result = tool
             .execute(json!({"command": "grep -f/etc/passwd root ./src"}))
             .await
@@ -359,7 +424,11 @@ mod tests {
 
     #[tokio::test]
     async fn shell_blocks_tilde_user_path_argument() {
-        let tool = ShellTool::new(test_security(AutonomyLevel::Supervised), test_runtime());
+        let tool = ShellTool::new(
+            test_security(AutonomyLevel::Supervised),
+            test_runtime(),
+            None,
+        );
         let result = tool
             .execute(json!({"command": "cat ~root/.ssh/id_rsa"}))
             .await
@@ -374,7 +443,11 @@ mod tests {
 
     #[tokio::test]
     async fn shell_blocks_input_redirection_path_bypass() {
-        let tool = ShellTool::new(test_security(AutonomyLevel::Supervised), test_runtime());
+        let tool = ShellTool::new(
+            test_security(AutonomyLevel::Supervised),
+            test_runtime(),
+            None,
+        );
         let result = tool
             .execute(json!({"command": "cat </etc/passwd"}))
             .await
@@ -435,7 +508,7 @@ mod tests {
         let _g1 = EnvGuard::set("API_KEY", "sk-test-secret-12345");
         let _g2 = EnvGuard::set("ZEROCLAW_API_KEY", "sk-test-secret-67890");
 
-        let tool = ShellTool::new(test_security_with_env_cmd(), test_runtime());
+        let tool = ShellTool::new(test_security_with_env_cmd(), test_runtime(), None);
         let result = tool
             .execute(json!({"command": "env"}))
             .await
@@ -453,7 +526,7 @@ mod tests {
 
     #[tokio::test]
     async fn shell_preserves_path_and_home_for_env_command() {
-        let tool = ShellTool::new(test_security_with_env_cmd(), test_runtime());
+        let tool = ShellTool::new(test_security_with_env_cmd(), test_runtime(), None);
 
         let result = tool
             .execute(json!({"command": "env"}))
@@ -472,7 +545,7 @@ mod tests {
 
     #[tokio::test]
     async fn shell_blocks_plain_variable_expansion() {
-        let tool = ShellTool::new(test_security_with_env_cmd(), test_runtime());
+        let tool = ShellTool::new(test_security_with_env_cmd(), test_runtime(), None);
         let result = tool
             .execute(json!({"command": "echo $HOME"}))
             .await
@@ -491,6 +564,7 @@ mod tests {
         let tool = ShellTool::new(
             test_security_with_env_passthrough(&["ZEROCLAW_TEST_PASSTHROUGH"]),
             test_runtime(),
+            None,
         );
 
         let result = tool
@@ -530,7 +604,7 @@ mod tests {
             ..SecurityPolicy::default()
         });
 
-        let tool = ShellTool::new(security.clone(), test_runtime());
+        let tool = ShellTool::new(security.clone(), test_runtime(), None);
         let denied = tool
             .execute(json!({"command": "touch zeroclaw_shell_approval_test"}))
             .await
@@ -607,7 +681,7 @@ mod tests {
             workspace_dir: std::env::temp_dir(),
             ..SecurityPolicy::default()
         });
-        let tool = ShellTool::new(security, test_runtime());
+        let tool = ShellTool::new(security, test_runtime(), None);
         let result = tool
             .execute(json!({"command": "echo test"}))
             .await
@@ -623,7 +697,7 @@ mod tests {
             workspace_dir: std::env::temp_dir(),
             ..SecurityPolicy::default()
         });
-        let tool = ShellTool::new(security, test_runtime());
+        let tool = ShellTool::new(security, test_runtime(), None);
         let result = tool
             .execute(json!({"command": "nonexistent_binary_xyz_12345"}))
             .await
@@ -633,7 +707,7 @@ mod tests {
 
     #[tokio::test]
     async fn shell_captures_stderr_output() {
-        let tool = ShellTool::new(test_security(AutonomyLevel::Full), test_runtime());
+        let tool = ShellTool::new(test_security(AutonomyLevel::Full), test_runtime(), None);
         let result = tool
             .execute(json!({"command": "echo error_msg >&2"}))
             .await
@@ -649,7 +723,7 @@ mod tests {
             workspace_dir: std::env::temp_dir(),
             ..SecurityPolicy::default()
         });
-        let tool = ShellTool::new(security, test_runtime());
+        let tool = ShellTool::new(security, test_runtime(), None);
 
         let r1 = tool
             .execute(json!({"command": "echo first"}))
@@ -666,5 +740,57 @@ mod tests {
             r2.error.as_deref().unwrap_or("").contains("Rate limit")
                 || r2.error.as_deref().unwrap_or("").contains("budget")
         );
+    }
+
+    // ── §scope_policy shell enforcement tests ──────────────────
+
+    fn test_scope_policy(repos: Vec<(&str, Vec<&str>)>, commands: Vec<&str>) -> Arc<ScopePolicy> {
+        use crate::config::schema::{ScopePolicyConfig, ScopedRepo};
+        Arc::new(ScopePolicy::from_config(ScopePolicyConfig {
+            enabled: true,
+            allowed_repos: repos
+                .into_iter()
+                .map(|(repo, paths)| ScopedRepo {
+                    repo: repo.to_string(),
+                    paths: paths.into_iter().map(|p| p.to_string()).collect(),
+                })
+                .collect(),
+            scoped_commands: commands.into_iter().map(|c| c.to_string()).collect(),
+            ..ScopePolicyConfig::default()
+        }))
+    }
+
+    #[tokio::test]
+    async fn shell_scope_policy_refuses_out_of_scope_repo() {
+        let sp = test_scope_policy(vec![("acme/zeroclaw", vec!["/"])], vec!["gh"]);
+        let tool = ShellTool::new(test_security(AutonomyLevel::Full), test_runtime(), Some(sp));
+        let result = tool
+            .execute(json!({"command": "gh pr create --repo org/bad-repo"}))
+            .await
+            .expect("out-of-scope repo should return a result");
+        assert!(!result.success);
+        assert!(result.output.contains("Scope policy violation"));
+    }
+
+    #[tokio::test]
+    async fn shell_scope_policy_allows_unscoped_command() {
+        let sp = test_scope_policy(vec![("acme/zeroclaw", vec!["/"])], vec!["gh"]);
+        let tool = ShellTool::new(test_security(AutonomyLevel::Full), test_runtime(), Some(sp));
+        let result = tool
+            .execute(json!({"command": "date"}))
+            .await
+            .expect("unscoped command should succeed");
+        assert!(result.success);
+    }
+
+    #[tokio::test]
+    async fn shell_scope_policy_none_passes_all() {
+        let tool = ShellTool::new(test_security(AutonomyLevel::Full), test_runtime(), None);
+        let result = tool
+            .execute(json!({"command": "echo no-scope"}))
+            .await
+            .expect("no scope policy should allow command");
+        assert!(result.success);
+        assert!(result.output.contains("no-scope"));
     }
 }
