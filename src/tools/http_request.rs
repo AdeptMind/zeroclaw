@@ -1,5 +1,5 @@
 use super::traits::{Tool, ToolResult};
-use crate::security::SecurityPolicy;
+use crate::security::{ScopePolicy, SecurityPolicy};
 use async_trait::async_trait;
 use serde_json::json;
 use std::sync::Arc;
@@ -12,6 +12,7 @@ pub struct HttpRequestTool {
     allowed_domains: Vec<String>,
     max_response_size: usize,
     timeout_secs: u64,
+    scope_policy: Option<Arc<ScopePolicy>>,
 }
 
 impl HttpRequestTool {
@@ -20,12 +21,14 @@ impl HttpRequestTool {
         allowed_domains: Vec<String>,
         max_response_size: usize,
         timeout_secs: u64,
+        scope_policy: Option<Arc<ScopePolicy>>,
     ) -> Self {
         Self {
             security,
             allowed_domains: normalize_allowed_domains(allowed_domains),
             max_response_size,
             timeout_secs,
+            scope_policy,
         }
     }
 
@@ -123,7 +126,8 @@ impl HttpRequestTool {
         let builder = reqwest::Client::builder()
             .timeout(Duration::from_secs(timeout_secs))
             .connect_timeout(Duration::from_secs(10))
-            .redirect(reqwest::redirect::Policy::none());
+            .redirect(reqwest::redirect::Policy::none())
+            .user_agent("zeroclaw");
         let builder = crate::config::apply_runtime_proxy_to_builder(builder, "tool.http_request");
         let client = builder.build()?;
 
@@ -220,6 +224,23 @@ impl Tool for HttpRequestTool {
                 output: String::new(),
                 error: Some("Action blocked: rate limit exceeded".into()),
             });
+        }
+
+        // Scope policy check (before URL validation)
+        if let Some(ref sp) = self.scope_policy {
+            if let Err(violation) = sp.check_http_url(url) {
+                tracing::warn!(
+                    tool = "http_request",
+                    target = %violation.target,
+                    reason = %violation.reason,
+                    "scope policy violation"
+                );
+                return Ok(ToolResult {
+                    success: false,
+                    output: format!("Scope policy violation: {}", violation.reason),
+                    error: Some(format!("Scope policy violation: {}", violation.reason)),
+                });
+            }
         }
 
         let url = match self.validate_url(url) {
@@ -463,6 +484,8 @@ mod tests {
             allowed_domains.into_iter().map(String::from).collect(),
             1_000_000,
             30,
+            "ZeroClaw/test".into(),
+            None,
         )
     }
 
@@ -570,7 +593,14 @@ mod tests {
     #[test]
     fn validate_requires_allowlist() {
         let security = Arc::new(SecurityPolicy::default());
-        let tool = HttpRequestTool::new(security, vec![], 1_000_000, 30);
+        let tool = HttpRequestTool::new(
+            security,
+            vec![],
+            1_000_000,
+            30,
+            "ZeroClaw/test".into(),
+            None,
+        );
         let err = tool
             .validate_url("https://example.com")
             .unwrap_err()
@@ -686,7 +716,14 @@ mod tests {
             autonomy: AutonomyLevel::ReadOnly,
             ..SecurityPolicy::default()
         });
-        let tool = HttpRequestTool::new(security, vec!["example.com".into()], 1_000_000, 30);
+        let tool = HttpRequestTool::new(
+            security,
+            vec!["example.com".into()],
+            1_000_000,
+            30,
+            "ZeroClaw/test".into(),
+            None,
+        );
         let result = tool
             .execute(json!({"url": "https://example.com"}))
             .await
@@ -701,7 +738,14 @@ mod tests {
             max_actions_per_hour: 0,
             ..SecurityPolicy::default()
         });
-        let tool = HttpRequestTool::new(security, vec!["example.com".into()], 1_000_000, 30);
+        let tool = HttpRequestTool::new(
+            security,
+            vec!["example.com".into()],
+            1_000_000,
+            30,
+            "ZeroClaw/test".into(),
+            None,
+        );
         let result = tool
             .execute(json!({"url": "https://example.com"}))
             .await
@@ -724,6 +768,8 @@ mod tests {
             vec!["example.com".into()],
             10,
             30,
+            "ZeroClaw/test".into(),
+            None,
         );
         let text = "hello world this is long";
         let truncated = tool.truncate_response(text);
@@ -738,6 +784,8 @@ mod tests {
             vec!["example.com".into()],
             0, // max_response_size = 0 means no limit
             30,
+            "ZeroClaw/test".into(),
+            None,
         );
         let text = "a".repeat(10_000_000);
         assert_eq!(tool.truncate_response(&text), text);
@@ -750,6 +798,8 @@ mod tests {
             vec!["example.com".into()],
             5,
             30,
+            "ZeroClaw/test".into(),
+            None,
         );
         let text = "hello world";
         let truncated = tool.truncate_response(text);
@@ -934,5 +984,104 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(err.contains("IPv6"));
+    }
+
+    // ── Scope policy enforcement ────────────────────────────────
+
+    #[tokio::test]
+    async fn execute_scope_policy_blocks_out_of_scope_url() {
+        use crate::config::schema::{ScopePolicyConfig, ScopedRepo};
+
+        let security = Arc::new(SecurityPolicy {
+            autonomy: AutonomyLevel::Supervised,
+            ..SecurityPolicy::default()
+        });
+        let scope = Arc::new(ScopePolicy::from_config(ScopePolicyConfig {
+            enabled: true,
+            allowed_repos: vec![ScopedRepo {
+                repo: "acme/zeroclaw".into(),
+                paths: vec!["/".into()],
+            }],
+            allowed_http_domains: vec!["api.github.com".into()],
+            allowed_file_paths: vec![],
+            scoped_commands: vec![],
+        }));
+        let tool = HttpRequestTool::new(
+            security,
+            vec!["evil.com".into(), "api.github.com".into()],
+            1_000_000,
+            30,
+            "ZeroClaw/test".into(),
+            Some(scope),
+        );
+
+        let result = tool
+            .execute(json!({"url": "https://evil.com/data"}))
+            .await
+            .unwrap();
+        assert!(!result.success);
+        assert!(result
+            .error
+            .as_deref()
+            .unwrap()
+            .contains("Scope policy violation"));
+        assert!(result.output.contains("Scope policy violation"));
+    }
+
+    #[tokio::test]
+    async fn execute_scope_policy_allows_in_scope_url() {
+        use crate::config::schema::{ScopePolicyConfig, ScopedRepo};
+
+        let security = Arc::new(SecurityPolicy {
+            autonomy: AutonomyLevel::Supervised,
+            ..SecurityPolicy::default()
+        });
+        let scope = Arc::new(ScopePolicy::from_config(ScopePolicyConfig {
+            enabled: true,
+            allowed_repos: vec![ScopedRepo {
+                repo: "acme/zeroclaw".into(),
+                paths: vec!["/".into()],
+            }],
+            allowed_http_domains: vec!["api.github.com".into()],
+            allowed_file_paths: vec![],
+            scoped_commands: vec![],
+        }));
+        let tool = HttpRequestTool::new(
+            security,
+            vec!["api.github.com".into()],
+            1_000_000,
+            30,
+            "ZeroClaw/test".into(),
+            Some(scope),
+        );
+
+        // This will fail at the network level (no real server), but should NOT
+        // be blocked by scope policy. We check it passes the scope gate.
+        let result = tool
+            .execute(json!({"url": "https://api.github.com/repos/acme/zeroclaw/pulls"}))
+            .await
+            .unwrap();
+        // If scope had blocked it, error would contain "Scope policy violation"
+        assert!(!result
+            .error
+            .as_deref()
+            .unwrap_or("")
+            .contains("Scope policy violation"));
+    }
+
+    #[tokio::test]
+    async fn execute_scope_none_allows_any_url() {
+        // When scope_policy is None, no scope check is applied
+        let tool = test_tool(vec!["example.com"]);
+        // This will fail at the network level, but scope shouldn't block it
+        let result = tool
+            .execute(json!({"url": "https://example.com/test"}))
+            .await
+            .unwrap();
+        assert!(!result
+            .error
+            .as_deref()
+            .unwrap_or("")
+            .contains("Scope policy violation"));
     }
 }
