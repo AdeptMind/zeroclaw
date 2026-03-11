@@ -12,7 +12,6 @@ pub struct HttpRequestTool {
     allowed_domains: Vec<String>,
     max_response_size: usize,
     timeout_secs: u64,
-    user_agent: String,
     scope_policy: Option<Arc<ScopePolicy>>,
 }
 
@@ -22,7 +21,6 @@ impl HttpRequestTool {
         allowed_domains: Vec<String>,
         max_response_size: usize,
         timeout_secs: u64,
-        user_agent: String,
         scope_policy: Option<Arc<ScopePolicy>>,
     ) -> Self {
         Self {
@@ -30,7 +28,6 @@ impl HttpRequestTool {
             allowed_domains: normalize_allowed_domains(allowed_domains),
             max_response_size,
             timeout_secs,
-            user_agent,
             scope_policy,
         }
     }
@@ -130,7 +127,7 @@ impl HttpRequestTool {
             .timeout(Duration::from_secs(timeout_secs))
             .connect_timeout(Duration::from_secs(10))
             .redirect(reqwest::redirect::Policy::none())
-            .user_agent(&self.user_agent);
+            .user_agent("zeroclaw");
         let builder = crate::config::apply_runtime_proxy_to_builder(builder, "tool.http_request");
         let client = builder.build()?;
 
