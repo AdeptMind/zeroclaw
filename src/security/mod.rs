@@ -36,6 +36,7 @@ pub mod otp;
 pub mod pairing;
 pub mod policy;
 pub mod prompt_guard;
+pub mod scope_policy;
 pub mod secrets;
 pub mod traits;
 
@@ -51,6 +52,7 @@ pub use otp::OtpValidator;
 #[allow(unused_imports)]
 pub use pairing::PairingGuard;
 pub use policy::{AutonomyLevel, SecurityPolicy};
+pub use scope_policy::{ScopePolicy, ScopeViolation};
 #[allow(unused_imports)]
 pub use secrets::SecretStore;
 #[allow(unused_imports)]
