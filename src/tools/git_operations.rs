@@ -1,5 +1,5 @@
 use super::traits::{Tool, ToolResult};
-use crate::security::{AutonomyLevel, SecurityPolicy};
+use crate::security::{AutonomyLevel, ScopePolicy, SecurityPolicy};
 use async_trait::async_trait;
 use serde_json::json;
 use std::sync::Arc;
@@ -9,13 +9,19 @@ use std::sync::Arc;
 pub struct GitOperationsTool {
     security: Arc<SecurityPolicy>,
     workspace_dir: std::path::PathBuf,
+    scope_policy: Option<Arc<ScopePolicy>>,
 }
 
 impl GitOperationsTool {
-    pub fn new(security: Arc<SecurityPolicy>, workspace_dir: std::path::PathBuf) -> Self {
+    pub fn new(
+        security: Arc<SecurityPolicy>,
+        workspace_dir: std::path::PathBuf,
+        scope_policy: Option<Arc<ScopePolicy>>,
+    ) -> Self {
         Self {
             security,
             workspace_dir,
+            scope_policy,
         }
     }
 
@@ -492,6 +498,29 @@ impl Tool for GitOperationsTool {
             }
         };
 
+        // Scope policy: check git repo URL if provided
+        if let Some(ref sp) = self.scope_policy {
+            let url_or_repo = args
+                .get("url")
+                .or_else(|| args.get("repo"))
+                .and_then(|v| v.as_str());
+            if let Some(url) = url_or_repo {
+                if let Err(violation) = sp.check_git_repo(url) {
+                    tracing::warn!(
+                        tool = "git_operations",
+                        target = %violation.target,
+                        reason = %violation.reason,
+                        "scope policy violation"
+                    );
+                    return Ok(ToolResult {
+                        success: false,
+                        output: format!("Scope policy violation: {}", violation.reason),
+                        error: Some(format!("Scope policy violation: {}", violation.reason)),
+                    });
+                }
+            }
+        }
+
         // Check if we're in a git repository
         if !self.workspace_dir.join(".git").exists() {
             // Try to find .git in parent directories
@@ -577,7 +606,7 @@ mod tests {
             autonomy: AutonomyLevel::Supervised,
             ..SecurityPolicy::default()
         });
-        GitOperationsTool::new(security, dir.to_path_buf())
+        GitOperationsTool::new(security, dir.to_path_buf(), None)
     }
 
     #[test]
@@ -704,7 +733,7 @@ mod tests {
             autonomy: AutonomyLevel::ReadOnly,
             ..SecurityPolicy::default()
         });
-        let tool = GitOperationsTool::new(security, tmp.path().to_path_buf());
+        let tool = GitOperationsTool::new(security, tmp.path().to_path_buf(), None);
 
         let result = tool
             .execute(json!({"operation": "commit", "message": "test"}))
@@ -733,7 +762,7 @@ mod tests {
             autonomy: AutonomyLevel::ReadOnly,
             ..SecurityPolicy::default()
         });
-        let tool = GitOperationsTool::new(security, tmp.path().to_path_buf());
+        let tool = GitOperationsTool::new(security, tmp.path().to_path_buf(), None);
 
         let result = tool.execute(json!({"operation": "branch"})).await.unwrap();
         // Branch listing must not be blocked by read-only autonomy
@@ -751,7 +780,7 @@ mod tests {
             autonomy: AutonomyLevel::ReadOnly,
             ..SecurityPolicy::default()
         });
-        let tool = GitOperationsTool::new(security, tmp.path().to_path_buf());
+        let tool = GitOperationsTool::new(security, tmp.path().to_path_buf(), None);
 
         // This will fail because there's no git repo, but it shouldn't be blocked by autonomy
         let result = tool.execute(json!({"operation": "status"})).await.unwrap();
@@ -809,5 +838,111 @@ mod tests {
         let truncated = GitOperationsTool::truncate_commit_message(&long);
 
         assert_eq!(truncated.chars().count(), 2000);
+    }
+
+    #[tokio::test]
+    async fn scope_policy_blocks_out_of_scope_repo() {
+        use crate::config::schema::{ScopePolicyConfig, ScopedRepo};
+
+        let tmp = TempDir::new().unwrap();
+        std::process::Command::new("git")
+            .args(["init"])
+            .current_dir(tmp.path())
+            .output()
+            .unwrap();
+
+        let policy = ScopePolicy::from_config(ScopePolicyConfig {
+            enabled: true,
+            allowed_repos: vec![ScopedRepo {
+                repo: "acme/zeroclaw".into(),
+                paths: vec!["/".into()],
+            }],
+            ..Default::default()
+        });
+
+        let security = Arc::new(SecurityPolicy {
+            autonomy: AutonomyLevel::Supervised,
+            ..SecurityPolicy::default()
+        });
+        let tool =
+            GitOperationsTool::new(security, tmp.path().to_path_buf(), Some(Arc::new(policy)));
+
+        // Out-of-scope repo must be refused
+        let result = tool
+            .execute(json!({
+                "operation": "status",
+                "url": "https://github.com/evil/repo.git"
+            }))
+            .await
+            .unwrap();
+
+        assert!(!result.success);
+        assert!(result
+            .error
+            .as_deref()
+            .unwrap_or("")
+            .contains("Scope policy violation"));
+    }
+
+    #[tokio::test]
+    async fn scope_policy_allows_in_scope_repo() {
+        use crate::config::schema::{ScopePolicyConfig, ScopedRepo};
+
+        let tmp = TempDir::new().unwrap();
+        std::process::Command::new("git")
+            .args(["init"])
+            .current_dir(tmp.path())
+            .output()
+            .unwrap();
+
+        let policy = ScopePolicy::from_config(ScopePolicyConfig {
+            enabled: true,
+            allowed_repos: vec![ScopedRepo {
+                repo: "acme/zeroclaw".into(),
+                paths: vec!["/".into()],
+            }],
+            ..Default::default()
+        });
+
+        let security = Arc::new(SecurityPolicy {
+            autonomy: AutonomyLevel::Supervised,
+            ..SecurityPolicy::default()
+        });
+        let tool =
+            GitOperationsTool::new(security, tmp.path().to_path_buf(), Some(Arc::new(policy)));
+
+        // In-scope repo must be allowed (status will succeed on the init'd repo)
+        let result = tool
+            .execute(json!({
+                "operation": "status",
+                "url": "https://github.com/acme/zeroclaw.git"
+            }))
+            .await
+            .unwrap();
+
+        assert!(result.success);
+    }
+
+    #[tokio::test]
+    async fn scope_policy_none_allows_all() {
+        let tmp = TempDir::new().unwrap();
+        std::process::Command::new("git")
+            .args(["init"])
+            .current_dir(tmp.path())
+            .output()
+            .unwrap();
+
+        let tool = test_tool(tmp.path());
+
+        // No scope policy — any URL is fine
+        let result = tool
+            .execute(json!({
+                "operation": "status",
+                "url": "https://github.com/evil/repo.git"
+            }))
+            .await
+            .unwrap();
+
+        assert!(result.success);
     }
 }
