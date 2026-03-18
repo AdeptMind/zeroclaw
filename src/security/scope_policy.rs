@@ -71,7 +71,8 @@ impl ScopePolicy {
     /// Check an HTTP URL against scope policy.
     ///
     /// - Validates the domain against `http_domains` (if non-empty).
-    /// - Extracts org/repo from `api.github.com/repos/ORG/REPO/...` and checks against `repos`.
+    /// - Extracts org/repo (and file path for `contents/` endpoints) from
+    ///   `api.github.com/repos/ORG/REPO/...` and checks against `repos`.
     pub fn check_http_url(&self, url: &str) -> Result<(), ScopeViolation> {
         if !self.enabled {
             return Ok(());
@@ -88,10 +89,10 @@ impl ScopePolicy {
             });
         }
 
-        // GitHub API repo extraction
+        // GitHub API repo extraction (with optional path for contents/ endpoints)
         if host == "api.github.com" {
-            if let Some(org_repo) = extract_github_api_repo(url) {
-                self.check_repo("http_request", url, &org_repo)?;
+            if let Some((org_repo, path)) = extract_github_api_repo(url) {
+                self.check_repo("http_request", url, &org_repo, path.as_deref())?;
             }
         }
 
@@ -115,11 +116,11 @@ impl ScopePolicy {
             return Ok(());
         }
 
-        // Extract --repo or --project values
+        // Extract --repo or --project values (no file path at this level)
         let args: Vec<&str> = trimmed.split_whitespace().collect();
         for flag in &["--repo", "--project"] {
             if let Some(value) = extract_flag_value(&args, flag) {
-                self.check_repo("shell", command, &value.to_lowercase())?;
+                self.check_repo("shell", command, &value.to_lowercase(), None)?;
             }
         }
 
@@ -145,7 +146,7 @@ impl ScopePolicy {
             reason: "could not extract org/repo from git URL".into(),
         })?;
 
-        self.check_repo("git", url, &org_repo)
+        self.check_repo("git", url, &org_repo, None)
     }
 
     /// Check a file path against scope policy.
@@ -177,18 +178,42 @@ impl ScopePolicy {
         Ok(())
     }
 
-    /// Internal helper: check org/repo against allowed repos.
-    fn check_repo(&self, tool: &str, target: &str, org_repo: &str) -> Result<(), ScopeViolation> {
+    /// Internal helper: check org/repo (and optional file path) against allowed repos.
+    ///
+    /// If `path` is provided, it must start with one of the repo's allowed path
+    /// prefixes. The prefix `"/"` acts as a wildcard (all paths allowed).
+    fn check_repo(
+        &self,
+        tool: &str,
+        target: &str,
+        org_repo: &str,
+        path: Option<&str>,
+    ) -> Result<(), ScopeViolation> {
         if self.repos.is_empty() {
             return Ok(());
         }
 
-        if !self.repos.contains_key(org_repo) {
-            return Err(ScopeViolation {
-                tool: tool.into(),
-                target: target.into(),
-                reason: format!("repo '{}' not in allowed list", org_repo),
-            });
+        let allowed_paths = self.repos.get(org_repo).ok_or_else(|| ScopeViolation {
+            tool: tool.into(),
+            target: target.into(),
+            reason: format!("repo '{}' not in allowed list", org_repo),
+        })?;
+
+        if let Some(file_path) = path {
+            let path_ok = allowed_paths
+                .iter()
+                .any(|prefix| prefix == "/" || file_path.starts_with(prefix.as_str()));
+
+            if !path_ok {
+                return Err(ScopeViolation {
+                    tool: tool.into(),
+                    target: target.into(),
+                    reason: format!(
+                        "path '{}' not under allowed prefixes {:?} for repo '{}'",
+                        file_path, allowed_paths, org_repo
+                    ),
+                });
+            }
         }
 
         Ok(())
@@ -205,8 +230,15 @@ fn extract_host(url: &str) -> Option<&str> {
     Some(after_scheme.split('/').next().unwrap_or(after_scheme))
 }
 
-/// Extract `org/repo` from a GitHub API URL like `https://api.github.com/repos/ORG/REPO/...`.
-fn extract_github_api_repo(url: &str) -> Option<String> {
+/// Extract `(org/repo, optional_file_path)` from a GitHub API URL.
+///
+/// For `contents/` endpoints the file path is returned as `Some("/path/to/file")`.
+/// For all other endpoints (pulls, issues, etc.) the path is `None`.
+///
+/// Example:
+/// - `…/repos/Org/Repo/pulls` → `("org/repo", None)`
+/// - `…/repos/Org/Repo/contents/terraform/main.tf` → `("org/repo", Some("/terraform/main.tf"))`
+fn extract_github_api_repo(url: &str) -> Option<(String, Option<String>)> {
     let after_scheme = url
         .strip_prefix("https://")
         .or_else(|| url.strip_prefix("http://"))?;
@@ -214,7 +246,14 @@ fn extract_github_api_repo(url: &str) -> Option<String> {
     let segments: Vec<&str> = path.split('/').collect();
     // Expected: ["repos", ORG, REPO, ...]
     if segments.len() >= 3 && segments[0] == "repos" {
-        Some(format!("{}/{}", segments[1], segments[2]).to_lowercase())
+        let org_repo = format!("{}/{}", segments[1], segments[2]).to_lowercase();
+        // contents/ endpoint: ["repos", ORG, REPO, "contents", PATH...]
+        let file_path = if segments.len() >= 5 && segments[3] == "contents" {
+            Some(format!("/{}", segments[4..].join("/")))
+        } else {
+            None
+        };
+        Some((org_repo, file_path))
     } else {
         None
     }
@@ -335,6 +374,77 @@ mod tests {
         assert!(result.is_err());
         let err = result.unwrap_err();
         assert!(err.reason.contains("other/repo"));
+    }
+
+    // ── path filtering ──────────────────────────────────────────
+
+    fn policy_with_paths(paths: Vec<&str>) -> ScopePolicy {
+        ScopePolicy::from_config(ScopePolicyConfig {
+            enabled: true,
+            allowed_repos: vec![ScopedRepo {
+                repo: "acme/zeroclaw".into(),
+                paths: paths.into_iter().map(String::from).collect(),
+            }],
+            allowed_http_domains: vec!["api.github.com".into()],
+            allowed_file_paths: vec![],
+            scoped_commands: vec![],
+        })
+    }
+
+    #[test]
+    fn check_repo_path_allowed() {
+        let p = policy_with_paths(vec!["/terraform/"]);
+        assert!(p
+            .check_http_url(
+                "https://api.github.com/repos/acme/zeroclaw/contents/terraform/main.tf"
+            )
+            .is_ok());
+    }
+
+    #[test]
+    fn check_repo_path_denied() {
+        let p = policy_with_paths(vec!["/terraform/"]);
+        let result = p.check_http_url(
+            "https://api.github.com/repos/acme/zeroclaw/contents/src/main.rs",
+        );
+        assert!(result.is_err());
+        let err = result.unwrap_err();
+        assert!(err.reason.contains("/src/main.rs"));
+        assert!(err.reason.contains("/terraform/"));
+    }
+
+    #[test]
+    fn check_repo_path_wildcard_slash_allows_all() {
+        let p = policy_with_paths(vec!["/"]);
+        assert!(p
+            .check_http_url(
+                "https://api.github.com/repos/acme/zeroclaw/contents/anywhere/file.txt"
+            )
+            .is_ok());
+    }
+
+    #[test]
+    fn check_repo_no_path_in_url_skips_path_check() {
+        // pulls endpoint has no contents/ path — path check must be skipped
+        let p = policy_with_paths(vec!["/terraform/"]);
+        assert!(p
+            .check_http_url("https://api.github.com/repos/acme/zeroclaw/pulls")
+            .is_ok());
+    }
+
+    #[test]
+    fn check_repo_multiple_allowed_paths() {
+        let p = policy_with_paths(vec!["/terraform/", "/k8s/"]);
+        assert!(p
+            .check_http_url(
+                "https://api.github.com/repos/acme/zeroclaw/contents/k8s/deploy.yaml"
+            )
+            .is_ok());
+        assert!(p
+            .check_http_url(
+                "https://api.github.com/repos/acme/zeroclaw/contents/src/lib.rs"
+            )
+            .is_err());
     }
 
     // ── check_shell_command ─────────────────────────────────────
